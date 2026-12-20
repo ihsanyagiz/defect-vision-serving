@@ -1,0 +1,58 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: defect-vision-api
+    ports:
+      - "8000:8000"
+    environment:
+      - CONFIG_PATH=/app/configs/config.yaml
+      - MODEL_PATH=/app/models/model_int8.onnx
+      - ORT_INTRA_OP_NUM_THREADS=4
+    volumes:
+      - ./models:/app/models:ro
+      - ./configs:/app/configs:ro
+    restart: unless-stopped
+    networks:
+      - monitoring-net
+
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    container_name: defect-vision-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.retention.time=15d"
+    depends_on:
+      - api
+    restart: unless-stopped
+    networks:
+      - monitoring-net
+
+  grafana:
+    image: grafana/grafana:11.1.0
+    container_name: defect-vision-grafana
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+    networks:
+      - monitoring-net
+
+volumes:
+  grafana_data:
+
+networks:
+  monitoring-net:
+    driver: bridge
