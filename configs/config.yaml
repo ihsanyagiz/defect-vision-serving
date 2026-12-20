@@ -34,7 +34,7 @@ paths:
 
 onnx:
   opset_version: 17
-  quantization_mode: dynamic  # dynamic | static
+  quantization_mode: static  # static (QDQ, recommended for CNNs) | dynamic
   calibration_samples: 100
 
 benchmark:

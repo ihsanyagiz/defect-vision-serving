@@ -68,8 +68,8 @@ For end-to-end smoke testing without downloading the dataset, pass the `--synthe
 # 1) PyTorch fine-tuning -> models/best.pt
 python -m src.train --config configs/config.yaml
 
-# 2) ONNX FP32 export & INT8 quantization (dynamic or static)
-python -m src.export_onnx --config configs/config.yaml --mode dynamic
+# 2) ONNX FP32 export & INT8 quantization (static QDQ recommended for CNNs, or dynamic)
+python -m src.export_onnx --config configs/config.yaml --mode static
 
 # 3) PyTorch FP32 vs ONNX FP32 vs ONNX INT8 benchmark
 python -m src.benchmark --config configs/config.yaml --runs 200

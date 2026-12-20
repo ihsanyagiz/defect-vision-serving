@@ -36,8 +36,24 @@ def set_seed(seed: int) -> None:
 
 
 def build_model(model_name: str, num_classes: int, pretrained: bool = True) -> nn.Module:
-    """Instantiate a classification backbone from timm."""
-    return timm.create_model(model_name, pretrained=pretrained, num_classes=num_classes)
+    """Instantiate a classification backbone from timm.
+
+    ``exportable=True`` makes timm pick ONNX-friendly layer implementations (e.g. plain
+    activations and static padding instead of custom autograd/JIT variants). It changes
+    layer implementations only, not parameters, so checkpoints stay interchangeable.
+    Older timm releases or custom entrypoints that reject the flag fall back to defaults.
+    """
+    try:
+        return timm.create_model(
+            model_name, pretrained=pretrained, num_classes=num_classes, exportable=True
+        )
+    except TypeError as exc:
+        logger.warning(
+            "timm.create_model rejected exportable=True for '%s' (%s); using defaults.",
+            model_name,
+            exc,
+        )
+        return timm.create_model(model_name, pretrained=pretrained, num_classes=num_classes)
 
 
 def train_one_epoch(
@@ -114,6 +130,46 @@ def evaluate(
     return avg_loss, accuracy
 
 
+@torch.no_grad()
+def evaluate_per_class(
+    model: nn.Module,
+    loader: DataLoader[tuple[torch.Tensor, int]],
+    device: torch.device,
+    num_classes: int,
+) -> tuple[list[int], list[int]]:
+    """Return per-class (correct_counts, total_counts) over a loader."""
+    model.eval()
+    correct = torch.zeros(num_classes, dtype=torch.long)
+    totals = torch.zeros(num_classes, dtype=torch.long)
+
+    for images, labels in loader:
+        images = images.to(device, non_blocking=True)
+        preds = model(images).argmax(dim=1).cpu()
+        labels = labels.cpu()
+        totals += torch.bincount(labels, minlength=num_classes)
+        correct += torch.bincount(labels[preds == labels], minlength=num_classes)
+
+    return correct.tolist(), totals.tolist()
+
+
+def log_per_class_accuracy(
+    split_name: str,
+    classes: list[str],
+    correct: list[int],
+    totals: list[int],
+) -> None:
+    """Log a per-class accuracy table for the given split."""
+    width = max(len(name) for name in classes)
+    logger.info("Per-class %s accuracy:", split_name)
+    for name, n_correct, n_total in zip(classes, correct, totals):
+        if n_total == 0:
+            logger.info("  %-*s | n/a (no samples)", width, name)
+            continue
+        logger.info(
+            "  %-*s | acc=%.4f (%d/%d)", width, name, n_correct / n_total, n_correct, n_total
+        )
+
+
 def train(
     config: dict[str, Any],
     epochs_override: int | None = None,
@@ -188,6 +244,10 @@ def train(
 
     best_ckpt = torch.load(checkpoint_path, map_location=device, weights_only=True)
     model.load_state_dict(best_ckpt["model_state_dict"])
+
+    val_correct, val_totals = evaluate_per_class(model, val_loader, device, len(classes))
+    log_per_class_accuracy("validation (best checkpoint)", classes, val_correct, val_totals)
+
     test_loss, test_acc = evaluate(model, test_loader, criterion, device)
     logger.info("Final Test Evaluation | test_loss=%.4f test_acc=%.4f", test_loss, test_acc)
     return checkpoint_path

@@ -6,6 +6,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 import random
+import re
 from typing import Any
 
 import numpy as np
@@ -63,14 +64,42 @@ def get_transforms(
     )
 
 
+def _normalize_name(name: str) -> str:
+    """Lowercase a name and unify separators so 'Rolled-in Scale' == 'rolled_in_scale'."""
+    return re.sub(r"[\s\-]+", "_", name.strip().lower())
+
+
 def _match_class_name(raw_name: str, class_to_idx: dict[str, int]) -> int | None:
-    """Resolve directory or filename prefix to a known class index."""
-    normalized = raw_name.strip().lower()
-    if normalized in class_to_idx:
-        return class_to_idx[normalized]
+    """Resolve a directory name or image filename to a known class index.
+
+    Resolution order:
+      1. Exact class name (e.g. directory ``rolled-in_scale``).
+      2. Full class-name prefix used by Kaggle NEU-DET filenames
+         (e.g. ``crazing_1.jpg``, ``pitted_surface_12.jpg``, ``rolled-in_scale_5.jpg``).
+         Longer class names are tried first and the match must end on a non-letter
+         boundary, so a class name never matches a longer, unrelated word.
+      3. Classic NEU-CLS short prefixes (e.g. ``Cr_1.bmp``, ``RS-42.jpg``).
+    """
+    stem = raw_name.strip()
+    if Path(stem).suffix.lower() in IMAGE_EXTENSIONS:
+        stem = Path(stem).stem
+    normalized = _normalize_name(stem)
+    if not normalized:
+        return None
+
+    normalized_classes = {_normalize_name(name): idx for name, idx in class_to_idx.items()}
+    if normalized in normalized_classes:
+        return normalized_classes[normalized]
+
+    for cls_name in sorted(normalized_classes, key=len, reverse=True):
+        boundary_char = normalized[len(cls_name) : len(cls_name) + 1]
+        if normalized.startswith(cls_name) and not boundary_char.isalpha():
+            return normalized_classes[cls_name]
+
     for prefix, cls_name in NEU_PREFIX_MAP.items():
-        if normalized.startswith(prefix) and cls_name in class_to_idx:
-            return class_to_idx[cls_name]
+        target = _normalize_name(cls_name)
+        if normalized.startswith(prefix) and target in normalized_classes:
+            return normalized_classes[target]
     return None
 
 
@@ -80,7 +109,8 @@ def discover_samples(data_dir: str | Path, classes: list[str]) -> list[Sample]:
     Supported layouts:
       1. ``data_dir/<class_name>/*.jpg``
       2. ``data_dir/train/images/<class_name>/*.jpg`` (and ``validation/images/...``)
-      3. Flat directory with NEU prefixes (e.g., ``Cr_1.bmp``, ``Sc_42.jpg``)
+      3. Flat directory with Kaggle NEU-DET filenames (e.g., ``crazing_1.jpg``,
+         ``rolled-in_scale_5.jpg``) or classic NEU prefixes (e.g., ``Cr_1.bmp``, ``Sc_42.jpg``)
     """
     root = Path(data_dir)
     if not root.exists():
