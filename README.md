@@ -1,8 +1,8 @@
 # Edge Vision Serving & Optimization Pipeline (NEU Surface Defect)
 
-Endüstriyel kalite kontrol senaryosu (**NEU Surface Defect — 6 sınıf çelik yüzey kusuru**) için uçtan uca, production-ready görüntü sınıflandırma, model optimizasyonu (**ONNX FP32 + INT8 Quantization**), yüksek performanslı inference serving (**FastAPI + ONNX Runtime**) ve gözlemlenebilirlik (**Prometheus + Grafana**) pipeline'ı.
+An end-to-end, production-ready computer vision classification, model optimization (**ONNX FP32 + INT8 Quantization**), high-performance inference serving (**FastAPI + ONNX Runtime**), and observability (**Prometheus + Grafana**) pipeline built for industrial quality control on the **NEU Surface Defect** dataset (6 steel surface defect classes).
 
-## 1. Mimari
+## 1. Architecture
 
 ```mermaid
 flowchart LR
@@ -16,39 +16,39 @@ flowchart LR
     H --> I["Grafana\n(:3000)"]
 ```
 
-## 2. Proje Yapısı
+## 2. Project Structure
 
 ```text
 defect-vision-serving/
 ├── configs/
-│   └── config.yaml           # Model, eğitim, quantization ve serving ayarları
+│   └── config.yaml           # Model, training, quantization, and serving configuration
 ├── src/
 │   ├── __init__.py           # YAML config loader
-│   ├── dataset.py            # NEU veri yükleme, augmentation ve stratified split
+│   ├── dataset.py            # NEU dataset loading, augmentation, and stratified split
 │   ├── train.py              # PyTorch fine-tuning -> models/best.pt
 │   ├── export_onnx.py        # best.pt -> model_fp32.onnx -> model_int8.onnx
-│   └── benchmark.py          # PyTorch vs ONNX FP32 vs ONNX INT8 karşılaştırması
+│   └── benchmark.py          # PyTorch vs ONNX FP32 vs ONNX INT8 benchmark suite
 ├── app/
 │   ├── __init__.py
-│   ├── main.py               # FastAPI (/health, /predict, /metrics)
-│   ├── inference.py          # ONNX Runtime session ve Pillow/NumPy preprocessing
-│   └── schemas.py            # Pydantic v2 kontratları
+│   ├── main.py               # FastAPI service (/health, /predict, /metrics)
+│   ├── inference.py          # ONNX Runtime session management and Pillow/NumPy preprocessing
+│   └── schemas.py            # Pydantic v2 request/response schemas
 ├── tests/
-│   ├── test_inference.py     # ONNX çıktı şekli & preprocessing unit testleri
-│   └── test_api.py           # /health, /predict, /metrics integration testleri
+│   ├── test_inference.py     # ONNX output shape & preprocessing unit tests
+│   └── test_api.py           # /health, /predict, /metrics integration tests
 ├── monitoring/
-│   └── prometheus.yml        # Prometheus scrape konfigürasyonu
+│   └── prometheus.yml        # Prometheus scrape configuration
 ├── .github/workflows/
-│   └── ci.yml                # Ruff lint + Pytest CI pipeline
+│   └── ci.yml                # Automated Ruff lint + Pytest CI pipeline
 ├── Dockerfile                # Multi-stage python:3.10-slim production image
-├── docker-compose.yml        # api + prometheus + grafana servisleri
-├── requirements.txt          # Sürüm sabitli bağımlılıklar
+├── docker-compose.yml        # api + prometheus + grafana stack
+├── requirements.txt          # Pinned dependencies
 └── README.md
 ```
 
-## 3. Kurulum ve Eğitim Pipeline'ı
+## 3. Setup & Training Pipeline
 
-### 3.1 Yerel Ortam Kurulumu
+### 3.1 Local Environment
 
 ```bash
 python -m venv .venv
@@ -56,39 +56,39 @@ source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-### 3.2 Veri Seti Hazırlığı
+### 3.2 Dataset Preparation
 
-NEU Surface Defect veri setini `data/NEU-DET/` altına çıkarın (`configs/config.yaml` içinde değiştirilebilir). `src/dataset.py` hem standart `ImageFolder` (`data/NEU-DET/<sinif>/*.jpg`), hem NEU-DET iç içe klasör yapısını hem de klasik `Cr_`, `In_`, `Pa_`, `PS_`, `RS_`, `Sc_` önekli düz klasör yapısını otomatik tanır.
+Extract the NEU Surface Defect dataset under `data/NEU-DET/` (configurable in `configs/config.yaml`). `src/dataset.py` automatically detects standard `ImageFolder` layouts (`data/NEU-DET/<class_name>/*.jpg`), nested NEU-DET directories, and flat NEU-CLS filename prefixes (`Cr_`, `In_`, `Pa_`, `PS_`, `RS_`, `Sc_`).
 
-Veri seti olmadan uçtan uca smoke test için `--synthetic` bayrağı kullanılabilir.
+For end-to-end smoke testing without downloading the dataset, pass the `--synthetic` flag.
 
-### 3.3 Eğitim, ONNX Dönüşümü ve Benchmark
+### 3.3 Train, Export to ONNX & Benchmark
 
 ```bash
-# 1) PyTorch Fine-Tuning -> models/best.pt
+# 1) PyTorch fine-tuning -> models/best.pt
 python -m src.train --config configs/config.yaml
 
-# 2) ONNX FP32 & INT8 Quantization (dynamic veya static)
+# 2) ONNX FP32 export & INT8 quantization (dynamic or static)
 python -m src.export_onnx --config configs/config.yaml --mode dynamic
 
-# 3) PyTorch vs ONNX FP32 vs ONNX INT8 Benchmark
+# 3) PyTorch FP32 vs ONNX FP32 vs ONNX INT8 benchmark
 python -m src.benchmark --config configs/config.yaml --runs 200
 ```
 
-## 4. Tek Komutla Production Deployment (`docker-compose`)
+## 4. Single-Command Production Deployment (`docker-compose`)
 
 ```bash
 docker-compose up --build -d
 ```
 
-Ayağa kalkan servisler:
+Available endpoints and dashboards:
 - **FastAPI Serving & Swagger UI:** http://localhost:8000/docs
 - **Health Check:** http://localhost:8000/health
 - **Prometheus Metrics:** http://localhost:8000/metrics
 - **Prometheus UI:** http://localhost:9090
 - **Grafana UI:** http://localhost:3000 (`admin` / `admin`)
 
-### Örnek Tahmin İsteği
+### Sample Inference Request
 
 ```bash
 curl -X POST "http://localhost:8000/predict?top_k=3" \
@@ -96,9 +96,9 @@ curl -X POST "http://localhost:8000/predict?top_k=3" \
   -F "file=@sample_defect.jpg"
 ```
 
-## 5. Benchmark Sonuç Tablosu
+## 5. Benchmark Results
 
-`python -m src.benchmark` çıktısını kendi donanımınızda elde ettikten sonra aşağıdaki tabloyu güncelleyebilirsiniz (`mobilenetv3_large_100`, `224x224`, CPU `batch_size=1` referans değerleri):
+Run `python -m src.benchmark` on your target hardware to populate exact numbers (`mobilenetv3_large_100`, `224x224`, CPU `batch_size=1` reference footprint):
 
 | Backend | Accuracy (%) | p50 Latency (ms) | p95 Latency (ms) | Throughput (FPS) | Size (MB) |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -106,7 +106,7 @@ curl -X POST "http://localhost:8000/predict?top_k=3" \
 | ONNX Runtime FP32 | _TBD (run benchmark)_ | _TBD_ | _TBD_ | _TBD_ | ~16.2 |
 | ONNX Runtime INT8 | _TBD (run benchmark)_ | _TBD_ | _TBD_ | _TBD_ | ~4.3 |
 
-## 6. Test ve Kod Kalitesi
+## 6. Testing & Code Quality
 
 ```bash
 ruff check .
