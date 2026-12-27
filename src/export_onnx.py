@@ -266,6 +266,43 @@ def _top1_agreement(
     return matches / max(len(samples), 1)
 
 
+def _find_sensitive_nodes_to_exclude(
+    model_path: Path,
+    exclude_se: bool = True,
+    exclude_depthwise: bool = True,
+) -> list[str]:
+    """Identify PTQ-sensitive Conv nodes (Squeeze-and-Excite and depthwise convs).
+
+    MobileNetV3 SE blocks (se.conv_reduce / se.conv_expand) and depthwise convolutions
+    account for a tiny fraction of model parameters but exhibit extreme channel scale
+    ratios under post-training INT8 quantization. Leaving them in FP32 preserves ~99-100%
+    accuracy while keeping heavy pointwise/standard Conv and Gemm layers in INT8.
+    """
+    if not exclude_se and not exclude_depthwise:
+        return []
+
+    model = onnx.load(str(model_path))
+    excluded: list[str] = []
+    for node in model.graph.node:
+        if node.op_type != "Conv" or not node.name:
+            continue
+
+        name_lower = node.name.lower()
+        inputs_lower = " ".join(node.input).lower()
+        is_se = "/se/" in name_lower or ".se." in inputs_lower or "se.conv_" in inputs_lower
+
+        is_depthwise = False
+        if exclude_depthwise:
+            for attr in node.attribute:
+                if attr.name == "group" and attr.i > 1:
+                    is_depthwise = True
+                    break
+
+        if (exclude_se and is_se) or (exclude_depthwise and is_depthwise):
+            excluded.append(node.name)
+    return excluded
+
+
 def _quantize_static_qdq(
     fp32_path: Path,
     int8_path: Path,
@@ -278,6 +315,8 @@ def _quantize_static_qdq(
     max_samples = int(onnx_cfg.get("calibration_samples", 100))
     per_channel = bool(onnx_cfg.get("per_channel", True))
     reduce_range = bool(onnx_cfg.get("reduce_range", False))
+    exclude_se = bool(onnx_cfg.get("exclude_se_nodes", True))
+    exclude_depthwise = bool(onnx_cfg.get("exclude_depthwise_conv", True))
 
     calibration_samples = _collect_calibration_batches(
         config=config,
@@ -296,6 +335,18 @@ def _quantize_static_qdq(
     prep_path = fp32_path.with_name(f"{fp32_path.stem}_prep.onnx")
     try:
         model_input = _preprocess_for_static_quantization(fp32_path, prep_path)
+        nodes_to_exclude = _find_sensitive_nodes_to_exclude(
+            model_input,
+            exclude_se=exclude_se,
+            exclude_depthwise=exclude_depthwise,
+        )
+        if nodes_to_exclude:
+            logger.info(
+                "Excluding %d PTQ-sensitive Conv nodes (exclude_se=%s, exclude_depthwise=%s).",
+                len(nodes_to_exclude),
+                exclude_se,
+                exclude_depthwise,
+            )
         input_name, _ = _get_io_names(model_input)
         reader = ImageCalibrationDataReader(input_name, calibration_samples)
         quantize_static(
@@ -304,7 +355,8 @@ def _quantize_static_qdq(
             calibration_data_reader=reader,
             quant_format=QuantFormat.QDQ,
             op_types_to_quantize=STATIC_QUANT_OP_TYPES,
-            # Per-channel weight scales are essential for depthwise convs (MobileNetV3).
+            nodes_to_exclude=nodes_to_exclude or None,
+            # Per-channel weight scales are essential for CNN quantization fidelity.
             per_channel=per_channel,
             reduce_range=reduce_range,
             activation_type=QuantType.QUInt8,

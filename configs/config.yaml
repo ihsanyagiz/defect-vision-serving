@@ -36,6 +36,8 @@ onnx:
   opset_version: 17
   quantization_mode: static  # static (QDQ, recommended for CNNs) | dynamic
   calibration_samples: 100
+  exclude_se_nodes: true
+  exclude_depthwise_conv: true
 
 benchmark:
   warmup_runs: 20
