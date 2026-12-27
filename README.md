@@ -143,7 +143,15 @@ Evaluated live against `POST http://127.0.0.1:8000/predict` (`ResNet18` Static I
 
 - **Error Analysis:** The single misclassification (`inclusion_284.jpg`, predicted as `pitted_surface`) had a low confidence score of **48.65%**, demonstrating well-calibrated uncertainty suitable for operator-review thresholding in production.
 
-### 6.2 Automated Testing & Code Quality (CI)
+### 6.2 Out-of-Domain Rejection (`non_steel` 7th Class) & Domain-Shift Notes
+
+To prevent the closed-set 6-class classifier from forcing arbitrary non-steel uploads into a defect label, a balanced 7th class (`non_steel`, 300 images: 150 RGB + 150 grayscale samples from CIFAR-10) was added to the training pipeline and serving UI (`GET /`):
+
+- **7-Class Held-Out Test Accuracy:** **99.37%** (ONNX FP32) / **97.14%** (ONNX Static INT8, `10.78 MB`, `27.84 ms` p50, `36.9 FPS`).
+- **Live Serving Behavior:** General non-steel images (e.g., landscapes, everyday objects) are classified as `non_steel` (`Non-Steel (Out of Domain)` badge in the web UI, ~12 ms on local CPU).
+- **Domain-Shift Observation:** High-contrast grayscale off-angle metal imagery (e.g., bundled ribbed steel rebar) shares strong linear metallic texture features with flat-sheet `scratches`. In production, fixed overhead line-scan cameras constrain the input domain; for open-upload scenarios, expanding `non_steel` with industrial off-angle metal negatives further hardens rejection.
+
+### 6.3 Automated Testing & Code Quality (CI)
 
 All automated checks run via GitHub Actions (`.github/workflows/ci.yml`) on every push and pull request:
 
