@@ -15,7 +15,7 @@ from PIL import Image, UnidentifiedImageError
 from prometheus_client import Counter, Histogram
 from prometheus_fastapi_instrumentator import Instrumentator
 
-from app.inference import InferenceResult, ONNXDefectClassifier
+from app.inference import InferenceResult, ONNXDefectClassifier, UnsupportedBitDepthError
 from app.limits import RequestSizeLimitMiddleware, ServingLimits
 from app.schemas import ClassProbability, HealthResponse, PredictionResponse
 
@@ -430,7 +430,12 @@ def _decode_and_predict(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Invalid or corrupted image file: {exc}",
         ) from exc
-    return clf.predict(img, top_k=top_k)
+    try:
+        return clf.predict(img, top_k=top_k)
+    except UnsupportedBitDepthError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, detail=str(exc)
+        ) from exc
 
 
 def create_app(classifier: ONNXDefectClassifier | None = None) -> FastAPI:

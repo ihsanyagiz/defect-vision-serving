@@ -29,6 +29,10 @@ DEFAULT_MEAN: tuple[float, float, float] = (0.485, 0.456, 0.406)
 DEFAULT_STD: tuple[float, float, float] = (0.229, 0.224, 0.225)
 
 
+class UnsupportedBitDepthError(ValueError):
+    """Raised for integer or float images with more than 8 bits per channel."""
+
+
 @dataclass(frozen=True)
 class InferenceResult:
     """Structured output returned by ONNXDefectClassifier.predict."""
@@ -47,6 +51,14 @@ def preprocess_image(
     std: tuple[float, float, float] | list[float] = DEFAULT_STD,
 ) -> np.ndarray:
     """Convert a PIL image to a normalized NCHW float32 tensor suitable for ONNX Runtime."""
+    # Pillow clips these modes to 0-255 instead of scaling them, which turns most of a 12- or
+    # 16-bit image white. The real value range is not recorded in the file (12-bit data is
+    # usually stored in 16 bits), so guessing a scale would be silently wrong as well.
+    if image.mode.startswith("I") or image.mode == "F":
+        raise UnsupportedBitDepthError(
+            f"Images with more than 8 bits per channel are not supported (mode {image.mode}). "
+            "Scale the sensor range to 8 bits before uploading."
+        )
     rgb_image = image.convert("RGB")
     resized = rgb_image.resize((image_size, image_size), resample=Image.Resampling.BILINEAR)
     arr = np.asarray(resized, dtype=np.float32) / 255.0

@@ -15,6 +15,7 @@ import time
 import zlib
 
 from fastapi.testclient import TestClient
+import numpy as np
 from PIL import Image
 import pytest
 
@@ -145,6 +146,21 @@ def test_rejects_unsupported_format_despite_allowed_content_type(
     assert _post(client, _image_bytes("GIF")).status_code == 400
     psd_header = b"8BPS\x00\x01" + b"\0" * 6 + struct.pack(">HIIHH", 3, 8, 8, 8, 3) + b"\0" * 64
     assert _post(client, psd_header).status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("fmt", "dtype"),
+    [("PNG", "uint16"), ("TIFF", "uint16"), ("TIFF", ">u2"), ("TIFF", "int32"), ("TIFF", "float32")],
+)
+def test_rejects_high_bit_depth_instead_of_clipping(
+    make_client: ClientFactory, fmt: str, dtype: str
+) -> None:
+    pixels = np.linspace(0, 4095, 64 * 64).reshape(64, 64).astype(dtype)
+    buf = io.BytesIO()
+    Image.fromarray(pixels).save(buf, format=fmt)
+    response = _post(make_client(), buf.getvalue())
+    assert response.status_code == 415
+    assert "8 bits" in response.json()["detail"]
 
 
 def test_rejects_empty_file(make_client: ClientFactory) -> None:

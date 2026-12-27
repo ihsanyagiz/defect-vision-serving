@@ -105,7 +105,7 @@ The trained models are not part of the repository. Place `model_int8.onnx` (or `
 | `MAX_CONCURRENT_PREDICTIONS` | 2 | request is queued |
 | `MAX_QUEUED_PREDICTIONS` | 32 | `503` with `Retry-After` |
 
-Images are decoded only as JPEG, PNG, BMP, TIFF, or WebP, whatever content type the client declares.
+Images are decoded only as JPEG, PNG, BMP, TIFF, or WebP, whatever content type the client declares. Images with more than 8 bits per channel (typical for 12/16-bit industrial cameras) are rejected with `415`; scale them to 8 bits first.
 
 ### Sample Inference Request
 
@@ -145,22 +145,12 @@ Measured on CPU (`batch_size=1`, `224x224`, 20 warmup + 200 timed runs) on the h
 
 ### 6.1 End-to-End HTTP Serving Evaluation (`model_int8.onnx`)
 
-Evaluated live against `POST http://127.0.0.1:8000/predict` (`ResNet18` Static INT8 QDQ, `CPUExecutionProvider`) across all **360** held-out NEU-DET validation images (60 images per class):
+Latency measured live against `POST http://127.0.0.1:8000/predict` (`ResNet18` Static INT8 QDQ, `CPUExecutionProvider`) over 360 NEU-DET images:
 
-- **Overall Accuracy:** **359 / 360 (99.72%)**
 - **ONNX INT8 Model Latency (CPU):** `p50 = 11.18 ms` | `p95 = 14.59 ms` | `mean = 12.24 ms` (~89 FPS)
 - **End-to-End HTTP Latency (upload + decode + preprocess + inference + JSON):** `p50 = 26.39 ms` | `p95 = 32.80 ms` | `mean = 27.35 ms`
 
-| Defect Class | Correct / Total | Accuracy (%) |
-| --- | ---: | ---: |
-| `crazing` | 60 / 60 | 100.00 |
-| `inclusion` | 59 / 60 | 98.33 |
-| `patches` | 60 / 60 | 100.00 |
-| `pitted_surface` | 60 / 60 | 100.00 |
-| `rolled-in_scale` | 60 / 60 | 100.00 |
-| `scratches` | 60 / 60 | 100.00 |
-
-- **Error Analysis:** The single misclassification (`inclusion_284.jpg`, predicted as `pitted_surface`) had a low confidence score of **48.65%**, demonstrating well-calibrated uncertainty suitable for operator-review thresholding in production.
+> **Correction:** An earlier version of this section reported 99.72% accuracy on these 360 images as a held-out result. It was not held out: `src/dataset.py` pools the `train/` and `validation/` folders of the Kaggle archive and re-splits them, so with the default seed 308 of the 360 images fall into this project's own train (258) or validation (50) split. The figures in [section 5](#5-benchmark-results) use the project's test split, which is disjoint from both.
 
 ### 6.2 Out-of-Domain Rejection (`non_steel` 7th Class) & Domain-Shift Notes
 
@@ -175,10 +165,10 @@ To prevent the closed-set 6-class classifier from forcing arbitrary non-steel up
 All automated checks run via GitHub Actions (`.github/workflows/ci.yml`) on every push and pull request:
 
 - **Linting (`ruff check .`):** 0 errors
-- **Unit & Integration Tests (`python -m pytest -v`):** **34 / 34 passed**
+- **Unit & Integration Tests (`python -m pytest -v`):** **39 / 39 passed**
   - `tests/test_inference.py` (6 tests): RGB/Grayscale/RGBA preprocessing shapes & dtypes, ImageNet normalization accuracy, numerically stable softmax, real ONNX Runtime 6-class session execution.
   - `tests/test_api.py` (7 tests): `GET /` interactive QA dashboard, `GET /health` (healthy & degraded modes), `POST /predict` (valid image, HTTP 415 invalid media type, HTTP 400 corrupted image, HTTP 503 missing model), and `GET /metrics` Prometheus counters/histograms.
-  - `tests/test_limits.py` (21 tests): request size (incl. chunked) and pixel limits, decoder allowlist, load shedding with a responsive event loop, and `/livez` / `/readyz` with missing, corrupted, or mismatched models.
+  - `tests/test_limits.py` (26 tests): request size (incl. chunked) and pixel limits, decoder allowlist, high bit-depth rejection, load shedding with a responsive event loop, and `/livez` / `/readyz` with missing, corrupted, or mismatched models.
 
 ```bash
 ruff check .
