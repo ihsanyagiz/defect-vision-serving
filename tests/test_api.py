@@ -31,6 +31,15 @@ def client(tmp_path: Path) -> TestClient:
         yield test_client
 
 
+def test_dashboard_served_at_root(client: TestClient) -> None:
+    """GET / serves the self-contained HTML QA dashboard."""
+    response = client.get("/")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/html")
+    assert "Inspect Surface" in response.text
+    assert "/predict?top_k=6" in response.text
+
+
 def test_health_endpoint_healthy(client: TestClient) -> None:
     """GET /health returns healthy status and loaded model metadata."""
     response = client.get("/health")
