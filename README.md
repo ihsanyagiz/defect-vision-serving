@@ -98,29 +98,29 @@ curl -X POST "http://localhost:8000/predict?top_k=3" \
 
 ## 5. Benchmark Results
 
-Measured on CPU (`batch_size=1`, `224x224`, 20 warmup + 200 timed runs) on the held-out NEU Surface Defect test set (270 images, 45 per class).
+Measured on CPU (`batch_size=1`, `224x224`, 20 warmup + 200 timed runs) on the held-out **7-class** test set (6 NEU Surface Defect classes + `non_steel` out-of-domain rejection class, 315 images total, 45 per class).
 
-### Primary Backbone: `resnet18` (Static INT8 QDQ)
-
-| Backend | Accuracy (%) | p50 Latency (ms) | p95 Latency (ms) | Throughput (FPS) | Size (MB) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| PyTorch FP32 | 100.00 | 56.00 | 83.25 | 16.1 | 42.72 |
-| ONNX Runtime FP32 | 100.00 | 32.89 | 51.02 | 28.0 | 42.64 |
-| **ONNX Runtime INT8 (Static QDQ)** | **98.89** | **24.18** | **34.69** | **38.6** | **10.78** |
-
-**Key Takeaways (`resnet18`):**
-- **2.40x higher throughput** (`16.1 → 38.6 FPS`) and **2.32x lower p50 latency** (`56.00 → 24.18 ms`) vs PyTorch FP32.
-- **3.96x smaller footprint** (`42.72 → 10.78 MB`) with only a **1.11%** accuracy trade-off (`99.0%` FP32–INT8 calibration agreement).
-
-### Architecture Comparison: `mobilenetv3_large_100`
+### Primary Backbone: `resnet18` — 7 Classes (`6 NEU Defects + non_steel`, Static INT8 QDQ)
 
 | Backend | Accuracy (%) | p50 Latency (ms) | p95 Latency (ms) | Throughput (FPS) | Size (MB) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| PyTorch FP32 | 100.00 | 19.63 | 29.36 | 48.7 | 16.24 |
-| **ONNX Runtime FP32** | **100.00** | **6.76** | **7.70** | **144.6** | **16.05** |
-| ONNX Runtime INT8 (Selective QDQ) | 77.78 | 10.55 | 15.98 | 83.4 | 8.85 |
+| PyTorch FP32 | 99.37 | 54.35 | 79.80 | 16.9 | 42.72 |
+| ONNX Runtime FP32 | 99.37 | 39.18 | 49.54 | 25.8 | 42.64 |
+| **ONNX Runtime INT8 (Static QDQ)** | **97.14** | **27.84** | **34.75** | **36.9** | **10.78** |
 
-> **Engineering Note:** `mobilenetv3_large_100` achieves **144.6 FPS (6.76 ms p50)** at 100% accuracy in ONNX FP32, but its HardSwish + Squeeze-and-Excite blocks degrade under Post-Training INT8 Quantization (PTQ). `resnet18` uses standard `Conv + ReLU` blocks, making it substantially more PTQ-friendly (`98.89%` INT8 accuracy, `3.96x` compression, and faster than FP32).
+**Key Takeaways (`resnet18`, 7-class with OOD rejection):**
+- **2.18x higher throughput** (`16.9 → 36.9 FPS`) and **1.95x lower p50 latency** (`54.35 → 27.84 ms`) vs PyTorch FP32.
+- **3.96x smaller footprint** (`42.72 → 10.78 MB`) with **97.14%** test accuracy including `non_steel` out-of-domain rejection.
+
+### Baseline 6-Class Architecture Comparison (NEU-DET Only)
+
+| Model & Backend | Accuracy (%) | p50 Latency (ms) | p95 Latency (ms) | Throughput (FPS) | Size (MB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `resnet18` — ONNX Runtime INT8 (Static QDQ) | 98.89 | 24.18 | 34.69 | 38.6 | 10.78 |
+| `mobilenetv3_large_100` — ONNX Runtime FP32 | 100.00 | 6.76 | 7.70 | 144.6 | 16.05 |
+| `mobilenetv3_large_100` — ONNX Runtime INT8 (Selective QDQ) | 77.78 | 10.55 | 15.98 | 83.4 | 8.85 |
+
+> **Engineering Note:** `mobilenetv3_large_100` achieves **144.6 FPS (6.76 ms p50)** at 100% accuracy in ONNX FP32, but its HardSwish + Squeeze-and-Excite blocks degrade under Post-Training INT8 Quantization (PTQ). `resnet18` uses standard `Conv + ReLU` blocks, making it substantially more PTQ-friendly (`97.14%–98.89%` INT8 accuracy, `3.96x` compression, and ~2.2–2.4x faster than PyTorch FP32).
 
 ## 6. Live API Evaluation & Verification Report
 
