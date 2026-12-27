@@ -13,7 +13,7 @@ import pytest
 from app.inference import DEFAULT_CLASSES, ONNXDefectClassifier, preprocess_image, softmax
 
 
-def build_dummy_onnx_model(output_path: Path, num_classes: int = 6, image_size: int = 224) -> Path:
+def build_dummy_onnx_model(output_path: Path, num_classes: int = 7, image_size: int = 224) -> Path:
     """Create a valid minimal ONNX classification graph: GlobalAveragePool -> Flatten -> Gemm."""
     rng = np.random.default_rng(42)
     weights = rng.standard_normal((num_classes, 3), dtype=np.float32)
@@ -83,8 +83,11 @@ def test_softmax_numerical_stability() -> None:
 
 
 def test_onnx_classifier_output_shape_and_prediction(tmp_path: Path) -> None:
-    """ONNXDefectClassifier executes a real ONNX Runtime session and returns valid 6-class output."""
-    model_path = build_dummy_onnx_model(tmp_path / "model_int8.onnx", num_classes=6, image_size=224)
+    """ONNXDefectClassifier executes a real ONNX Runtime session and returns valid 7-class output."""
+    num_classes = len(DEFAULT_CLASSES)
+    model_path = build_dummy_onnx_model(
+        tmp_path / "model_int8.onnx", num_classes=num_classes, image_size=224
+    )
     classifier = ONNXDefectClassifier(model_path=model_path, classes=list(DEFAULT_CLASSES), image_size=224)
 
     assert classifier.is_loaded
@@ -92,7 +95,7 @@ def test_onnx_classifier_output_shape_and_prediction(tmp_path: Path) -> None:
 
     sample_tensor = np.zeros((2, 3, 224, 224), dtype=np.float32)
     raw_logits = classifier.predict_tensor(sample_tensor)
-    assert raw_logits.shape == (2, 6)
+    assert raw_logits.shape == (2, num_classes)
 
     img = Image.new("RGB", (200, 200), color=(90, 110, 130))
     result = classifier.predict(img, top_k=3)
@@ -100,7 +103,7 @@ def test_onnx_classifier_output_shape_and_prediction(tmp_path: Path) -> None:
     assert result.predicted_class in DEFAULT_CLASSES
     assert 0.0 <= result.confidence <= 1.0
     assert result.inference_time_ms >= 0.0
-    assert len(result.probabilities) == 6
+    assert len(result.probabilities) == num_classes
     assert np.isclose(sum(result.probabilities.values()), 1.0, atol=1e-5)
     assert len(result.top_k) == 3
     assert result.top_k[0][0] == result.predicted_class

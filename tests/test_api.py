@@ -24,7 +24,9 @@ def _make_png_bytes(width: int = 200, height: int = 200) -> bytes:
 @pytest.fixture()
 def client(tmp_path: Path) -> TestClient:
     """Create a FastAPI TestClient backed by a real temporary ONNX Runtime session."""
-    model_path = build_dummy_onnx_model(tmp_path / "test_model.onnx", num_classes=6, image_size=224)
+    model_path = build_dummy_onnx_model(
+        tmp_path / "test_model.onnx", num_classes=len(DEFAULT_CLASSES), image_size=224
+    )
     classifier = ONNXDefectClassifier(model_path=model_path, classes=list(DEFAULT_CLASSES), image_size=224)
     application = create_app(classifier=classifier)
     with TestClient(application) as test_client:
@@ -37,7 +39,7 @@ def test_dashboard_served_at_root(client: TestClient) -> None:
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/html")
     assert "Inspect Surface" in response.text
-    assert "/predict?top_k=6" in response.text
+    assert "/predict?top_k=7" in response.text
 
 
 def test_health_endpoint_healthy(client: TestClient) -> None:
@@ -48,7 +50,7 @@ def test_health_endpoint_healthy(client: TestClient) -> None:
     body = response.json()
     assert body["status"] == "healthy"
     assert body["model_loaded"] is True
-    assert len(body["classes"]) == 6
+    assert len(body["classes"]) == len(DEFAULT_CLASSES)
     assert "CPUExecutionProvider" in body["runtime_providers"]
 
 
@@ -82,7 +84,7 @@ def test_predict_endpoint_success(client: TestClient) -> None:
     assert body["predicted_class"] in DEFAULT_CLASSES
     assert 0.0 <= body["confidence"] <= 1.0
     assert body["inference_time_ms"] >= 0.0
-    assert len(body["probabilities"]) == 6
+    assert len(body["probabilities"]) == len(DEFAULT_CLASSES)
     assert abs(sum(body["probabilities"].values()) - 1.0) < 1e-4
     assert len(body["top_k"]) == 3
 

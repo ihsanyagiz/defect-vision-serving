@@ -23,6 +23,7 @@ DEFAULT_CLASSES: tuple[str, ...] = (
     "pitted_surface",
     "rolled-in_scale",
     "scratches",
+    "non_steel",
 )
 DEFAULT_MEAN: tuple[float, float, float] = (0.485, 0.456, 0.406)
 DEFAULT_STD: tuple[float, float, float] = (0.229, 0.224, 0.225)

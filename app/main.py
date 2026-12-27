@@ -262,7 +262,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     inspectBtn.innerHTML = '<span class="spinner"></span>Inspecting...';
     var form = new FormData();
     form.append("file", currentFile, currentFile.name);
-    fetch("/predict?top_k=6", { method: "POST", body: form })
+    fetch("/predict?top_k=7", { method: "POST", body: form })
       .then(function (res) {
         return res.json().catch(function () { return {}; }).then(function (body) {
           if (!res.ok) { throw new Error(body.detail ? String(body.detail) : "Request failed with HTTP " + res.status); }
@@ -270,7 +270,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         });
       })
       .then(function (data) {
-        badge.textContent = prettyName(data.predicted_class);
+        badge.textContent = data.predicted_class === "non_steel"
+          ? "Non-Steel (Out of Domain)"
+          : prettyName(data.predicted_class);
         badge.style.display = "inline-block";
         confVal.textContent = (data.confidence * 100).toFixed(2) + "%";
         var ms = Number(data.inference_time_ms);
@@ -420,7 +422,7 @@ def create_app(classifier: ONNXDefectClassifier | None = None) -> FastAPI:
     async def predict(
         request: Request,
         file: UploadFile = File(..., description="Steel surface image file (JPEG/PNG/BMP)."),
-        top_k: int = Query(default=3, ge=1, le=6, description="Number of top classes to return."),
+        top_k: int = Query(default=3, ge=1, le=7, description="Number of top classes to return."),
     ) -> PredictionResponse:
         clf = _get_classifier(request)
         if clf is None or not clf.is_loaded:

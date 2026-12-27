@@ -1,7 +1,7 @@
 model:
   name: resnet18
   pretrained: true
-  num_classes: 6
+  num_classes: 7
   image_size: 224
   mean: [0.485, 0.456, 0.406]
   std: [0.229, 0.224, 0.225]
@@ -13,6 +13,7 @@ classes:
   - pitted_surface
   - rolled-in_scale
   - scratches
+  - non_steel
 
 training:
   batch_size: 32
