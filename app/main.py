@@ -12,7 +12,7 @@ from anyio import CapacityLimiter, to_thread
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import HTMLResponse, JSONResponse
 from PIL import Image, UnidentifiedImageError
-from prometheus_client import Counter, Histogram
+from prometheus_client import Counter, Gauge, Histogram
 from prometheus_fastapi_instrumentator import Instrumentator
 
 from app.inference import InferenceResult, ONNXDefectClassifier, UnsupportedBitDepthError
@@ -35,6 +35,16 @@ INFERENCE_LATENCY_HISTOGRAM = Histogram(
     "ONNX Runtime model inference duration in seconds.",
     buckets=(0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0),
 )
+CONFIDENCE_HISTOGRAM = Histogram(
+    "defect_prediction_confidence",
+    "Top-1 probability of each prediction.",
+    buckets=(0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 0.99, 1.0),
+)
+MODEL_READY_GAUGE = Gauge(
+    "defect_model_ready",
+    "1 when a validated model is loaded, 0 when the API is serving in degraded mode.",
+)
+HTTP_LATENCY_BUCKETS = (0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0)
 
 ALLOWED_CONTENT_TYPES = {
     "image/jpeg",
@@ -392,6 +402,8 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         except Exception:
             # Stay up but not ready: /readyz and /predict return 503 until this is fixed.
             logger.exception("Failed to load the inference model; serving in degraded mode.")
+    clf = application.state.classifier
+    MODEL_READY_GAUGE.set(1 if clf is not None and clf.is_loaded else 0)
     limits: ServingLimits = application.state.limits
     application.state.predict_limiter = CapacityLimiter(limits.max_concurrent_predictions)
     yield
@@ -456,7 +468,7 @@ def create_app(classifier: ONNXDefectClassifier | None = None) -> FastAPI:
         should_group_status_codes=False,
         should_ignore_untemplated=True,
         excluded_handlers=["/metrics"],
-    ).instrument(application).expose(application, endpoint="/metrics", include_in_schema=True)
+    ).instrument(application, latency_lowr_buckets=HTTP_LATENCY_BUCKETS).expose(application, endpoint="/metrics", include_in_schema=True)
 
     @application.get("/", response_class=HTMLResponse, include_in_schema=False)
     async def dashboard() -> HTMLResponse:
@@ -530,6 +542,7 @@ def create_app(classifier: ONNXDefectClassifier | None = None) -> FastAPI:
         )
 
         PREDICTIONS_COUNTER.labels(predicted_class=result.predicted_class).inc()
+        CONFIDENCE_HISTOGRAM.observe(result.confidence)
         INFERENCE_LATENCY_HISTOGRAM.observe(result.inference_time_ms / 1000.0)
 
         return PredictionResponse(

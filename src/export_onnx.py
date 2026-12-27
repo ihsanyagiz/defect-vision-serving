@@ -21,9 +21,10 @@ from onnxruntime.quantization import (
 )
 from onnxruntime.quantization.shape_inference import quant_pre_process
 import torch
+from torch.utils.data import Dataset
 
 from src import DEFAULT_CONFIG_PATH, load_config
-from src.dataset import create_dataloaders
+from src.dataset import NEUDefectDataset, create_dataloaders
 from src.train import build_model
 
 logging.basicConfig(
@@ -40,8 +41,12 @@ OUTPUT_NAME = "logits"
 # HardSigmoid in squeeze-excite blocks) adds error with little speed benefit.
 STATIC_QUANT_OP_TYPES: list[str] = ["Conv", "Gemm"]
 
-# Minimum FP32 vs INT8 top-1 agreement on calibration data before a warning is raised.
+# Minimum FP32 vs INT8 top-1 agreement on validation data for an INT8 model to be accepted.
 MIN_TOP1_AGREEMENT = 0.95
+
+
+class QuantizationQualityError(RuntimeError):
+    """Raised when the INT8 model deviates too much from the FP32 model."""
 
 
 class ImageCalibrationDataReader(CalibrationDataReader):
@@ -194,35 +199,42 @@ def export_fp32_onnx(
     return output_path
 
 
-def _collect_calibration_batches(
-    config: dict[str, Any],
-    image_size: int,
-    max_samples: int,
-    synthetic: bool,
+def _to_batches(
+    dataset: Dataset[tuple[torch.Tensor, int]], max_samples: int | None = None
 ) -> list[np.ndarray]:
-    """Collect single-image calibration tensors for static INT8 quantization."""
-    try:
-        _, val_loader, _ = create_dataloaders(config, synthetic=synthetic)
-        batches: list[np.ndarray] = []
-        for images, _ in val_loader:
-            for img in images:
-                batches.append(np.ascontiguousarray(img.unsqueeze(0).numpy(), dtype=np.float32))
-                if len(batches) >= max_samples:
-                    return batches
-        if batches:
-            return batches
-    except Exception as exc:
-        logger.warning(
-            "Could not load real calibration images (%s). Falling back to random tensors; "
-            "the INT8 model will be poorly calibrated and should not be deployed.",
-            exc,
+    """Return up to ``max_samples`` dataset images as single-image NCHW float32 batches."""
+    total = len(dataset)  # type: ignore[arg-type]
+    count = total if max_samples is None else min(max_samples, total)
+    return [
+        np.ascontiguousarray(dataset[i][0].unsqueeze(0).numpy(), dtype=np.float32)
+        for i in range(count)
+    ]
+
+
+def _collect_quantization_samples(
+    config: dict[str, Any],
+    max_calibration_samples: int,
+    synthetic: bool,
+) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """Return (calibration, verification) samples from disjoint splits.
+
+    Calibration uses training images without augmentation, so that FP32 vs INT8 agreement can
+    be checked on validation images the quantizer has not seen. Missing data raises: a model
+    calibrated on anything else must not be produced by accident.
+    """
+    train_loader, val_loader, _ = create_dataloaders(config, synthetic=synthetic)
+    calibration_ds = train_loader.dataset
+    verification_ds = val_loader.dataset
+    if isinstance(calibration_ds, NEUDefectDataset) and isinstance(verification_ds, NEUDefectDataset):
+        calibration_ds = NEUDefectDataset(
+            calibration_ds.samples, transform=verification_ds.transform
         )
 
-    rng = np.random.default_rng(int(config["training"]["seed"]))
-    return [
-        rng.standard_normal((1, 3, image_size, image_size), dtype=np.float32)
-        for _ in range(min(max_samples, 32))
-    ]
+    calibration = _to_batches(calibration_ds, max_calibration_samples)
+    verification = _to_batches(verification_ds)
+    if not calibration or not verification:
+        raise RuntimeError("Static quantization needs non-empty train and validation splits.")
+    return calibration, verification
 
 
 def _preprocess_for_static_quantization(fp32_path: Path, prep_path: Path) -> Path:
@@ -275,8 +287,8 @@ def _find_sensitive_nodes_to_exclude(
 
     MobileNetV3 SE blocks (se.conv_reduce / se.conv_expand) and depthwise convolutions
     account for a tiny fraction of model parameters but exhibit extreme channel scale
-    ratios under post-training INT8 quantization. Leaving them in FP32 preserves ~99-100%
-    accuracy while keeping heavy pointwise/standard Conv and Gemm layers in INT8.
+    ratios under post-training INT8 quantization. Leaving them in FP32 reduces the damage but
+    does not remove it: MobileNetV3 still dropped to 77.78% accuracy (see README, section 5).
     """
     if not exclude_se and not exclude_depthwise:
         return []
@@ -307,10 +319,13 @@ def _quantize_static_qdq(
     fp32_path: Path,
     int8_path: Path,
     config: dict[str, Any],
-    image_size: int,
     synthetic: bool,
 ) -> None:
-    """Static INT8 QDQ quantization tuned for CNN backbones (Conv + Gemm)."""
+    """Static INT8 QDQ quantization tuned for CNN backbones (Conv + Gemm).
+
+    ``int8_path`` is only written once the model passes the agreement check, so a rejected
+    model never ends up where the API would load it.
+    """
     onnx_cfg = config["onnx"]
     max_samples = int(onnx_cfg.get("calibration_samples", 100))
     per_channel = bool(onnx_cfg.get("per_channel", True))
@@ -318,10 +333,9 @@ def _quantize_static_qdq(
     exclude_se = bool(onnx_cfg.get("exclude_se_nodes", True))
     exclude_depthwise = bool(onnx_cfg.get("exclude_depthwise_conv", True))
 
-    calibration_samples = _collect_calibration_batches(
+    calibration_samples, verification_samples = _collect_quantization_samples(
         config=config,
-        image_size=image_size,
-        max_samples=max_samples,
+        max_calibration_samples=max_samples,
         synthetic=synthetic,
     )
     logger.info(
@@ -333,6 +347,7 @@ def _quantize_static_qdq(
     )
 
     prep_path = fp32_path.with_name(f"{fp32_path.stem}_prep.onnx")
+    candidate_path = int8_path.with_name(f"{int8_path.stem}_candidate.onnx")
     try:
         model_input = _preprocess_for_static_quantization(fp32_path, prep_path)
         nodes_to_exclude = _find_sensitive_nodes_to_exclude(
@@ -351,7 +366,7 @@ def _quantize_static_qdq(
         reader = ImageCalibrationDataReader(input_name, calibration_samples)
         quantize_static(
             model_input=str(model_input),
-            model_output=str(int8_path),
+            model_output=str(candidate_path),
             calibration_data_reader=reader,
             quant_format=QuantFormat.QDQ,
             op_types_to_quantize=STATIC_QUANT_OP_TYPES,
@@ -367,20 +382,27 @@ def _quantize_static_qdq(
                 "WeightSymmetric": True,
             },
         )
-    finally:
-        if prep_path.exists():
-            prep_path.unlink()
-
-    onnx.checker.check_model(onnx.load(str(int8_path)))
-    agreement = _top1_agreement(fp32_path, int8_path, calibration_samples)
-    logger.info("FP32 vs INT8 top-1 agreement on calibration set: %.4f", agreement)
-    if agreement < MIN_TOP1_AGREEMENT:
-        logger.warning(
-            "INT8 top-1 agreement %.4f is below %.2f. Consider more calibration samples, "
-            "onnx.reduce_range=true (x86 CPUs without VNNI), or dynamic mode.",
+        onnx.checker.check_model(onnx.load(str(candidate_path)))
+        agreement = _top1_agreement(fp32_path, candidate_path, verification_samples)
+        logger.info(
+            "FP32 vs INT8 top-1 agreement on %d validation images: %.4f",
+            len(verification_samples),
             agreement,
-            MIN_TOP1_AGREEMENT,
         )
+        if agreement < MIN_TOP1_AGREEMENT:
+            message = (
+                f"INT8 top-1 agreement {agreement:.4f} is below {MIN_TOP1_AGREEMENT:.2f}. Consider "
+                "more calibration samples, onnx.reduce_range=true (x86 CPUs without VNNI), or "
+                "serving the FP32 model."
+            )
+            # Synthetic runs use untrained models on noise, where agreement carries no meaning.
+            if not synthetic:
+                raise QuantizationQualityError(message)
+            logger.warning(message)
+        candidate_path.replace(int8_path)
+    finally:
+        prep_path.unlink(missing_ok=True)
+        candidate_path.unlink(missing_ok=True)
 
 
 def quantize_onnx_model(
@@ -388,7 +410,6 @@ def quantize_onnx_model(
     int8_path: Path,
     mode: str,
     config: dict[str, Any],
-    image_size: int,
     synthetic: bool = False,
 ) -> Path:
     """Quantize FP32 ONNX model to INT8 using dynamic or static quantization."""
@@ -406,7 +427,6 @@ def quantize_onnx_model(
             fp32_path=fp32_path,
             int8_path=int8_path,
             config=config,
-            image_size=image_size,
             synthetic=synthetic,
         )
     else:
@@ -462,7 +482,6 @@ def main() -> None:
         int8_path=Path(paths["onnx_int8"]),
         mode=mode,
         config=config,
-        image_size=image_size,
         synthetic=args.synthetic,
     )
 

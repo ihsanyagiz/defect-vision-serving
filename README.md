@@ -36,11 +36,18 @@ defect-vision-serving/
 │   └── schemas.py            # Pydantic v2 request/response schemas
 ├── tests/
 │   ├── test_inference.py     # ONNX output shape & preprocessing unit tests
-│   └── test_api.py           # /health, /predict, /metrics integration tests
+│   ├── test_api.py           # /health, /predict, /metrics integration tests
+│   ├── test_limits.py        # Upload limits, load shedding, readiness
+│   ├── test_dataset.py       # Discovery, split, train/serve preprocessing parity
+│   └── test_export.py        # ONNX export and INT8 quality gate
+├── scripts/
+│   └── smoke_test_image.sh   # Smoke test for a built API image (used by CI)
 ├── monitoring/
-│   └── prometheus.yml        # Prometheus scrape configuration
+│   ├── prometheus.yml        # Prometheus scrape configuration
+│   ├── alerts.yml            # Alert rules
+│   └── grafana/              # Provisioned data source and dashboard
 ├── .github/workflows/
-│   └── ci.yml                # Automated Ruff lint + Pytest CI pipeline
+│   └── ci.yml                # Ruff + Pytest, Docker image build and smoke test
 ├── Dockerfile                # Multi-stage python:3.12-slim production image
 ├── docker-compose.yml        # api + prometheus + grafana stack
 ├── requirements-serving.txt  # Pinned API runtime dependencies (used by Dockerfile and CI)
@@ -64,6 +71,8 @@ pip install -r requirements.txt
 
 Extract the NEU Surface Defect dataset under `data/NEU-DET/` (configurable in `configs/config.yaml`). `src/dataset.py` automatically detects standard `ImageFolder` layouts (`data/NEU-DET/<class_name>/*.jpg`), nested NEU-DET directories, and flat NEU-CLS filename prefixes (`Cr_`, `In_`, `Pa_`, `PS_`, `RS_`, `Sc_`).
 
+Static quantization calibrates on training images and then compares the INT8 and FP32 predictions on the validation split. If the data is missing, or fewer than 95% of predictions agree, `src.export_onnx` exits with an error and leaves any existing INT8 model untouched.
+
 For end-to-end smoke testing without downloading the dataset, pass the `--synthetic` flag.
 
 ### 3.3 Train, Export to ONNX & Benchmark
@@ -82,8 +91,11 @@ python -m src.benchmark --config configs/config.yaml --runs 200
 ## 4. Single-Command Production Deployment (`docker-compose`)
 
 ```bash
-docker-compose up --build -d
+cp .env.example .env    # then set GRAFANA_ADMIN_PASSWORD
+docker compose up --build -d
 ```
+
+Grafana applies the password only when its volume is first created. With an existing volume, change it with `docker compose exec grafana grafana cli admin reset-admin-password <new-password>`.
 
 Available endpoints and dashboards:
 - **FastAPI Serving & Swagger UI:** http://localhost:8000/docs
@@ -91,8 +103,10 @@ Available endpoints and dashboards:
 - **Liveness:** http://localhost:8000/livez
 - **Status Details:** http://localhost:8000/health (always `200`)
 - **Prometheus Metrics:** http://localhost:8000/metrics
-- **Prometheus UI:** http://localhost:9090
-- **Grafana UI:** http://localhost:3000 (`admin` / `admin`)
+- **Prometheus UI:** http://localhost:9090 (local machine only)
+- **Grafana UI:** http://localhost:3000 (local machine only, user `admin`), with the provisioned **Defect Vision Serving** dashboard
+
+Alert rules in `monitoring/alerts.yml` cover an unreachable API, a missing model, a 5xx rate above 5%, and p95 latency above 500 ms. They show up in Prometheus and on the dashboard; no Alertmanager is configured, so nothing is sent by email or chat yet.
 
 The trained models are not part of the repository. Place `model_int8.onnx` (or `model_fp32.onnx`) in `models/` first (see section 3.3); otherwise the API container reports `unhealthy`.
 
@@ -165,10 +179,13 @@ To prevent the closed-set 6-class classifier from forcing arbitrary non-steel up
 All automated checks run via GitHub Actions (`.github/workflows/ci.yml`) on every push and pull request:
 
 - **Linting (`ruff check .`):** 0 errors
-- **Unit & Integration Tests (`python -m pytest -v`):** **39 / 39 passed**
+- **Unit & Integration Tests (`python -m pytest -v`):** **65 / 65 passed**
   - `tests/test_inference.py` (6 tests): RGB/Grayscale/RGBA preprocessing shapes & dtypes, ImageNet normalization accuracy, numerically stable softmax, real ONNX Runtime 6-class session execution.
   - `tests/test_api.py` (7 tests): `GET /` interactive QA dashboard, `GET /health` (healthy & degraded modes), `POST /predict` (valid image, HTTP 415 invalid media type, HTTP 400 corrupted image, HTTP 503 missing model), and `GET /metrics` Prometheus counters/histograms.
   - `tests/test_limits.py` (26 tests): request size (incl. chunked) and pixel limits, decoder allowlist, high bit-depth rejection, load shedding with a responsive event loop, and `/livez` / `/readyz` with missing, corrupted, or mismatched models.
+  - `tests/test_dataset.py` (20 tests): folder layouts, disjoint and stratified splits, training/serving preprocessing parity.
+  - `tests/test_export.py` (6 tests): INT8 export, calibration data separation, rejection on missing data or low agreement.
+- **Docker image:** built and smoke-tested with and without a model; Compose, Prometheus, and alert configuration are validated.
 
 ```bash
 ruff check .

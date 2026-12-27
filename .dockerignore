@@ -1,0 +1,6 @@
+# Only what the Dockerfile copies is sent to the Docker daemon.
+*
+!app/
+!configs/
+!requirements-serving.txt
+**/__pycache__/

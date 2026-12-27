@@ -117,3 +117,5 @@ def test_metrics_endpoint_exposes_prometheus_metrics(client: TestClient) -> None
     assert response.status_code == 200
     assert "defect_predictions_total" in response.text
     assert "defect_inference_duration_seconds" in response.text
+    assert "defect_prediction_confidence_bucket" in response.text
+    assert "defect_model_ready 1.0" in response.text
