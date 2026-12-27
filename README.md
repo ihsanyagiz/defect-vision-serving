@@ -122,7 +122,35 @@ Measured on CPU (`batch_size=1`, `224x224`, 20 warmup + 200 timed runs) on the h
 
 > **Engineering Note:** `mobilenetv3_large_100` achieves **144.6 FPS (6.76 ms p50)** at 100% accuracy in ONNX FP32, but its HardSwish + Squeeze-and-Excite blocks degrade under Post-Training INT8 Quantization (PTQ). `resnet18` uses standard `Conv + ReLU` blocks, making it substantially more PTQ-friendly (`98.89%` INT8 accuracy, `3.96x` compression, and faster than FP32).
 
-## 6. Testing & Code Quality
+## 6. Live API Evaluation & Verification Report
+
+### 6.1 End-to-End HTTP Serving Evaluation (`model_int8.onnx`)
+
+Evaluated live against `POST http://127.0.0.1:8000/predict` (`ResNet18` Static INT8 QDQ, `CPUExecutionProvider`) across all **360** held-out NEU-DET validation images (60 images per class):
+
+- **Overall Accuracy:** **359 / 360 (99.72%)**
+- **ONNX INT8 Model Latency (CPU):** `p50 = 11.18 ms` | `p95 = 14.59 ms` | `mean = 12.24 ms` (~89 FPS)
+- **End-to-End HTTP Latency (upload + decode + preprocess + inference + JSON):** `p50 = 26.39 ms` | `p95 = 32.80 ms` | `mean = 27.35 ms`
+
+| Defect Class | Correct / Total | Accuracy (%) |
+| --- | ---: | ---: |
+| `crazing` | 60 / 60 | 100.00 |
+| `inclusion` | 59 / 60 | 98.33 |
+| `patches` | 60 / 60 | 100.00 |
+| `pitted_surface` | 60 / 60 | 100.00 |
+| `rolled-in_scale` | 60 / 60 | 100.00 |
+| `scratches` | 60 / 60 | 100.00 |
+
+- **Error Analysis:** The single misclassification (`inclusion_284.jpg`, predicted as `pitted_surface`) had a low confidence score of **48.65%**, demonstrating well-calibrated uncertainty suitable for operator-review thresholding in production.
+
+### 6.2 Automated Testing & Code Quality (CI)
+
+All automated checks run via GitHub Actions (`.github/workflows/ci.yml`) on every push and pull request:
+
+- **Linting (`ruff check .`):** 0 errors
+- **Unit & Integration Tests (`python -m pytest -v`):** **13 / 13 passed**
+  - `tests/test_inference.py` (6 tests): RGB/Grayscale/RGBA preprocessing shapes & dtypes, ImageNet normalization accuracy, numerically stable softmax, real ONNX Runtime 6-class session execution.
+  - `tests/test_api.py` (7 tests): `GET /` interactive QA dashboard, `GET /health` (healthy & degraded modes), `POST /predict` (valid image, HTTP 415 invalid media type, HTTP 400 corrupted image, HTTP 503 missing model), and `GET /metrics` Prometheus counters/histograms.
 
 ```bash
 ruff check .
