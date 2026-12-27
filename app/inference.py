@@ -120,13 +120,27 @@ class ONNXDefectClassifier:
         available = set(ort.get_available_providers())
         providers = [p for p in self.requested_providers if p in available] or ["CPUExecutionProvider"]
 
-        self._session = ort.InferenceSession(
+        session = ort.InferenceSession(
             str(self.model_path),
             sess_options=options,
             providers=providers,
         )
-        self._input_name = self._session.get_inputs()[0].name
-        self._output_name = self._session.get_outputs()[0].name
+        input_name = session.get_inputs()[0].name
+        output_name = session.get_outputs()[0].name
+
+        # Probe once so a model that cannot serve this config is rejected at load time
+        # instead of failing on every request. This also warms up the session.
+        probe = np.zeros((1, 3, self.image_size, self.image_size), dtype=np.float32)
+        output_shape = np.shape(session.run([output_name], {input_name: probe})[0])
+        if output_shape != (1, len(self.classes)):
+            raise ValueError(
+                f"Model output shape {output_shape} does not match "
+                f"configured class count ({len(self.classes)})."
+            )
+
+        self._session = session
+        self._input_name = input_name
+        self._output_name = output_name
         logger.info(
             "Loaded ONNX model %s with providers=%s (input=%s, output=%s)",
             self.model_path,
@@ -156,12 +170,6 @@ class ONNXDefectClassifier:
         elapsed_ms = (time.perf_counter() - start) * 1000.0
 
         probs = softmax(logits)[0]
-        if probs.shape[0] != len(self.classes):
-            raise ValueError(
-                f"Model output dimension ({probs.shape[0]}) does not match "
-                f"configured class count ({len(self.classes)})."
-            )
-
         prob_map = {cls_name: float(probs[idx]) for idx, cls_name in enumerate(self.classes)}
         sorted_items = sorted(prob_map.items(), key=lambda item: item[1], reverse=True)
         best_class, best_prob = sorted_items[0]

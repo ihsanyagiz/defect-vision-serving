@@ -1,22 +1,13 @@
+# --- Serving runtime (FastAPI, ONNX Runtime, Pillow, Prometheus) ---
+-r requirements-serving.txt
+
 # --- Core ML & Training ---
 torch==2.5.1
 torchvision==0.20.1
 timm==1.0.12
-numpy==1.26.4
-pillow==11.0.0
-PyYAML==6.0.2
 
-# --- ONNX Optimization & Inference ---
+# --- ONNX Export & Quantization ---
 onnx==1.17.0
-onnxruntime==1.20.1
-
-# --- FastAPI Serving & Observability ---
-fastapi==0.115.6
-uvicorn[standard]==0.34.0
-pydantic==2.10.4
-python-multipart==0.0.20
-prometheus-fastapi-instrumentator==7.0.0
-prometheus-client==0.21.1
 
 # --- Testing & Code Quality ---
 pytest==8.3.4

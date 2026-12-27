@@ -1,0 +1,13 @@
+# Runtime dependencies of the API image. Single source of truth: used by the Dockerfile,
+# by CI, and by requirements.txt.
+numpy==1.26.4
+onnxruntime==1.20.1
+pillow==13.0.0
+PyYAML==6.0.2
+fastapi==0.169.0
+starlette==1.11.2
+uvicorn[standard]==0.58.0
+pydantic==2.14.4
+python-multipart==0.0.37
+prometheus-fastapi-instrumentator==8.1.1
+prometheus-client==0.21.1
