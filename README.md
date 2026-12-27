@@ -31,6 +31,7 @@ defect-vision-serving/
 ├── app/
 │   ├── __init__.py
 │   ├── main.py               # FastAPI service (/health, /predict, /metrics)
+│   ├── limits.py             # Request size, pixel, and concurrency limits
 │   ├── inference.py          # ONNX Runtime session management and Pillow/NumPy preprocessing
 │   └── schemas.py            # Pydantic v2 request/response schemas
 ├── tests/
@@ -40,15 +41,18 @@ defect-vision-serving/
 │   └── prometheus.yml        # Prometheus scrape configuration
 ├── .github/workflows/
 │   └── ci.yml                # Automated Ruff lint + Pytest CI pipeline
-├── Dockerfile                # Multi-stage python:3.10-slim production image
+├── Dockerfile                # Multi-stage python:3.12-slim production image
 ├── docker-compose.yml        # api + prometheus + grafana stack
-├── requirements.txt          # Pinned dependencies
+├── requirements-serving.txt  # Pinned API runtime dependencies (used by Dockerfile and CI)
+├── requirements.txt          # Full environment: serving + training + dev tools
 └── README.md
 ```
 
 ## 3. Setup & Training Pipeline
 
 ### 3.1 Local Environment
+
+Requires Python 3.12.
 
 ```bash
 python -m venv .venv
@@ -83,10 +87,25 @@ docker-compose up --build -d
 
 Available endpoints and dashboards:
 - **FastAPI Serving & Swagger UI:** http://localhost:8000/docs
-- **Health Check:** http://localhost:8000/health
+- **Readiness:** http://localhost:8000/readyz (`503` until a valid model is loaded; used by the Docker healthcheck)
+- **Liveness:** http://localhost:8000/livez
+- **Status Details:** http://localhost:8000/health (always `200`)
 - **Prometheus Metrics:** http://localhost:8000/metrics
 - **Prometheus UI:** http://localhost:9090
 - **Grafana UI:** http://localhost:3000 (`admin` / `admin`)
+
+The trained models are not part of the repository. Place `model_int8.onnx` (or `model_fp32.onnx`) in `models/` first (see section 3.3); otherwise the API container reports `unhealthy`.
+
+### Serving Limits
+
+| Environment variable | Default | Response when exceeded |
+| --- | ---: | --- |
+| `MAX_REQUEST_BYTES` | 10485760 (10 MiB) | `413` |
+| `MAX_IMAGE_PIXELS` | 25000000 (25 MP) | `413` |
+| `MAX_CONCURRENT_PREDICTIONS` | 2 | request is queued |
+| `MAX_QUEUED_PREDICTIONS` | 32 | `503` with `Retry-After` |
+
+Images are decoded only as JPEG, PNG, BMP, TIFF, or WebP, whatever content type the client declares.
 
 ### Sample Inference Request
 
@@ -156,9 +175,10 @@ To prevent the closed-set 6-class classifier from forcing arbitrary non-steel up
 All automated checks run via GitHub Actions (`.github/workflows/ci.yml`) on every push and pull request:
 
 - **Linting (`ruff check .`):** 0 errors
-- **Unit & Integration Tests (`python -m pytest -v`):** **13 / 13 passed**
+- **Unit & Integration Tests (`python -m pytest -v`):** **34 / 34 passed**
   - `tests/test_inference.py` (6 tests): RGB/Grayscale/RGBA preprocessing shapes & dtypes, ImageNet normalization accuracy, numerically stable softmax, real ONNX Runtime 6-class session execution.
   - `tests/test_api.py` (7 tests): `GET /` interactive QA dashboard, `GET /health` (healthy & degraded modes), `POST /predict` (valid image, HTTP 415 invalid media type, HTTP 400 corrupted image, HTTP 503 missing model), and `GET /metrics` Prometheus counters/histograms.
+  - `tests/test_limits.py` (21 tests): request size (incl. chunked) and pixel limits, decoder allowlist, load shedding with a responsive event loop, and `/livez` / `/readyz` with missing, corrupted, or mismatched models.
 
 ```bash
 ruff check .

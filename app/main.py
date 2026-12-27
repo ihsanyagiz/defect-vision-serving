@@ -4,17 +4,19 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-import io
 import logging
 import os
+from typing import BinaryIO
 
+from anyio import CapacityLimiter, to_thread
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile, status
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from PIL import Image, UnidentifiedImageError
 from prometheus_client import Counter, Histogram
 from prometheus_fastapi_instrumentator import Instrumentator
 
-from app.inference import ONNXDefectClassifier
+from app.inference import InferenceResult, ONNXDefectClassifier
+from app.limits import RequestSizeLimitMiddleware, ServingLimits
 from app.schemas import ClassProbability, HealthResponse, PredictionResponse
 
 logging.basicConfig(
@@ -43,6 +45,9 @@ ALLOWED_CONTENT_TYPES = {
     "image/webp",
     "application/octet-stream",
 }
+# Decoders Pillow may use, whatever the declared content type. Without this list Pillow
+# probes every bundled parser (PSD, FITS, ...), exposing far more attack surface.
+ALLOWED_IMAGE_FORMATS = ("JPEG", "PNG", "BMP", "TIFF", "WEBP")
 
 DASHBOARD_HTML = r"""<!DOCTYPE html>
 <html lang="en">
@@ -379,11 +384,53 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     if not hasattr(application.state, "classifier") or application.state.classifier is None:
         config_path = os.getenv("CONFIG_PATH", "configs/config.yaml")
         model_override = os.getenv("MODEL_PATH")
-        application.state.classifier = ONNXDefectClassifier.from_config(
-            config_path=config_path,
-            model_path_override=model_override,
-        )
+        try:
+            application.state.classifier = ONNXDefectClassifier.from_config(
+                config_path=config_path,
+                model_path_override=model_override,
+            )
+        except Exception:
+            # Stay up but not ready: /readyz and /predict return 503 until this is fixed.
+            logger.exception("Failed to load the inference model; serving in degraded mode.")
+    limits: ServingLimits = application.state.limits
+    application.state.predict_limiter = CapacityLimiter(limits.max_concurrent_predictions)
     yield
+
+
+def _is_ready(request: Request) -> bool:
+    clf = _get_classifier(request)
+    return clf is not None and clf.is_loaded
+
+
+def _decode_and_predict(
+    clf: ONNXDefectClassifier, stream: BinaryIO, top_k: int, max_pixels: int
+) -> InferenceResult:
+    """Decode an uploaded image and classify it. CPU-bound: must run in a worker thread."""
+    try:
+        img = Image.open(stream, formats=ALLOWED_IMAGE_FORMATS)
+        # Image.open only parses the header; check dimensions before decoding any pixels.
+        if img.width * img.height > max_pixels:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=f"Image is {img.width}x{img.height}; the limit is {max_pixels} pixels.",
+            )
+        img.load()
+    except Image.DecompressionBombError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=f"Image exceeds the limit of {max_pixels} pixels.",
+        ) from exc
+    except UnidentifiedImageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Not a readable image. Supported formats: {', '.join(ALLOWED_IMAGE_FORMATS)}.",
+        ) from exc
+    except (OSError, SyntaxError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid or corrupted image file: {exc}",
+        ) from exc
+    return clf.predict(img, top_k=top_k)
 
 
 def create_app(classifier: ONNXDefectClassifier | None = None) -> FastAPI:
@@ -395,7 +442,11 @@ def create_app(classifier: ONNXDefectClassifier | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     application.state.classifier = classifier
+    limits = ServingLimits.from_env()
+    application.state.limits = limits
 
+    # Added before the instrumentator so that rejected requests still show up in /metrics.
+    application.add_middleware(RequestSizeLimitMiddleware, max_bytes=limits.max_request_bytes)
     Instrumentator(
         should_group_status_codes=False,
         should_ignore_untemplated=True,
@@ -408,14 +459,31 @@ def create_app(classifier: ONNXDefectClassifier | None = None) -> FastAPI:
 
     @application.get("/health", response_model=HealthResponse, tags=["System"])
     async def health(request: Request) -> HealthResponse:
+        """Descriptive status for humans and the dashboard. Always 200; probe /readyz instead."""
         clf = _get_classifier(request)
-        loaded = clf is not None and clf.is_loaded
+        loaded = _is_ready(request)
         return HealthResponse(
             status="healthy" if loaded else "degraded",
             model_loaded=loaded,
             model_path=str(clf.model_path) if clf is not None else None,
             runtime_providers=clf.active_providers if clf is not None else [],
             classes=clf.classes if clf is not None else [],
+        )
+
+    @application.get("/livez", tags=["System"])
+    async def livez() -> dict[str, str]:
+        """Liveness: the process is up and its event loop responds."""
+        return {"status": "alive"}
+
+    @application.get(
+        "/readyz", tags=["System"], responses={503: {"description": "No usable model loaded."}}
+    )
+    async def readyz(request: Request) -> JSONResponse:
+        """Readiness: 200 only when a validated model can serve predictions."""
+        if _is_ready(request):
+            return JSONResponse({"status": "ready"})
+        return JSONResponse(
+            {"status": "not_ready"}, status_code=status.HTTP_503_SERVICE_UNAVAILABLE
         )
 
     @application.post("/predict", response_model=PredictionResponse, tags=["Inference"])
@@ -437,22 +505,24 @@ def create_app(classifier: ONNXDefectClassifier | None = None) -> FastAPI:
                 detail=f"Unsupported media type '{file.content_type}'. Upload an image file.",
             )
 
-        payload = await file.read()
-        if not payload:
+        if not file.size:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Uploaded file is empty.",
             )
 
-        try:
-            with Image.open(io.BytesIO(payload)) as img:
-                img.load()
-                result = clf.predict(img, top_k=top_k)
-        except (UnidentifiedImageError, OSError) as exc:
+        # Decode and inference run off the event loop. The limiter bounds how many decoded
+        # images are in memory at once; beyond the queue limit, shed load.
+        limiter: CapacityLimiter = request.app.state.predict_limiter
+        if limiter.statistics().tasks_waiting >= limits.max_queued_predictions:
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Invalid or corrupted image file: {exc}",
-            ) from exc
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Server is at capacity. Retry shortly.",
+                headers={"Retry-After": "1"},
+            )
+        result = await to_thread.run_sync(
+            _decode_and_predict, clf, file.file, top_k, limits.max_image_pixels, limiter=limiter
+        )
 
         PREDICTIONS_COUNTER.labels(predicted_class=result.predicted_class).inc()
         INFERENCE_LATENCY_HISTOGRAM.observe(result.inference_time_ms / 1000.0)
