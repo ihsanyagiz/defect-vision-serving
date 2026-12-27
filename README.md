@@ -31,12 +31,14 @@ defect-vision-serving/
 ├── app/
 │   ├── __init__.py
 │   ├── main.py               # FastAPI service (/health, /predict, /metrics)
+│   ├── access.py             # API key authentication and rate limiting
 │   ├── limits.py             # Request size, pixel, and concurrency limits
 │   ├── inference.py          # ONNX Runtime session management and Pillow/NumPy preprocessing
 │   └── schemas.py            # Pydantic v2 request/response schemas
 ├── tests/
 │   ├── test_inference.py     # ONNX output shape & preprocessing unit tests
 │   ├── test_api.py           # /health, /predict, /metrics integration tests
+│   ├── test_access.py        # API keys and rate limiting
 │   ├── test_limits.py        # Upload limits, load shedding, readiness
 │   ├── test_dataset.py       # Discovery, split, train/serve preprocessing parity
 │   └── test_export.py        # ONNX export and INT8 quality gate
@@ -91,7 +93,7 @@ python -m src.benchmark --config configs/config.yaml --runs 200
 ## 4. Single-Command Production Deployment (`docker-compose`)
 
 ```bash
-cp .env.example .env    # then set GRAFANA_ADMIN_PASSWORD
+cp .env.example .env    # then set API_KEYS and GRAFANA_ADMIN_PASSWORD
 docker compose up --build -d
 ```
 
@@ -110,6 +112,15 @@ Alert rules in `monitoring/alerts.yml` cover an unreachable API, a missing model
 
 The trained models are not part of the repository. Place `model_int8.onnx` (or `model_fp32.onnx`) in `models/` first (see section 3.3); otherwise the API container reports `unhealthy`.
 
+### Authentication and Rate Limiting
+
+`POST /predict` expects one of the keys from `API_KEYS` in the `X-API-Key` header and answers `401` otherwise, before reading the upload. Compose refuses to start without keys. When the app runs without `API_KEYS`, for example in local development, `/predict` is open and a warning is logged.
+
+- Give each client its own key. To revoke or rotate one, edit `API_KEYS` and run `docker compose up -d api`.
+- Each key may send `RATE_LIMIT_PER_MINUTE` requests (default 300, `0` disables the limit) with bursts of up to `RATE_LIMIT_BURST` (default 30). Beyond that the API answers `429` with `Retry-After`. Without keys the limit applies per IP address.
+- Counters are kept in memory per process, so several workers or replicas each apply the limit separately.
+- `/`, `/docs`, `/health`, `/livez`, `/readyz`, and `/metrics` need no key. When exposing the service to the internet, put it behind a reverse proxy that terminates TLS (keys are sent in plain text otherwise) and publishes only the paths clients need.
+
 ### Serving Limits
 
 | Environment variable | Default | Response when exceeded |
@@ -126,6 +137,7 @@ Images are decoded only as JPEG, PNG, BMP, TIFF, or WebP, whatever content type 
 ```bash
 curl -X POST "http://localhost:8000/predict?top_k=3" \
   -H "accept: application/json" \
+  -H "X-API-Key: $API_KEY" \
   -F "file=@sample_defect.jpg"
 ```
 
@@ -179,10 +191,11 @@ To prevent the closed-set 6-class classifier from forcing arbitrary non-steel up
 All automated checks run via GitHub Actions (`.github/workflows/ci.yml`) on every push and pull request:
 
 - **Linting (`ruff check .`):** 0 errors
-- **Unit & Integration Tests (`python -m pytest -v`):** **65 / 65 passed**
+- **Unit & Integration Tests (`python -m pytest -v`):** **86 / 86 passed**
   - `tests/test_inference.py` (6 tests): RGB/Grayscale/RGBA preprocessing shapes & dtypes, ImageNet normalization accuracy, numerically stable softmax, real ONNX Runtime 6-class session execution.
   - `tests/test_api.py` (7 tests): `GET /` interactive QA dashboard, `GET /health` (healthy & degraded modes), `POST /predict` (valid image, HTTP 415 invalid media type, HTTP 400 corrupted image, HTTP 503 missing model), and `GET /metrics` Prometheus counters/histograms.
   - `tests/test_limits.py` (26 tests): request size (incl. chunked) and pixel limits, decoder allowlist, high bit-depth rejection, load shedding with a responsive event loop, and `/livez` / `/readyz` with missing, corrupted, or mismatched models.
+  - `tests/test_access.py` (21 tests): API keys, per-client rate limits, rejection before the upload is read.
   - `tests/test_dataset.py` (20 tests): folder layouts, disjoint and stratified splits, training/serving preprocessing parity.
   - `tests/test_export.py` (6 tests): INT8 export, calibration data separation, rejection on missing data or low agreement.
 - **Docker image:** built and smoke-tested with and without a model; Compose, Prometheus, and alert configuration are validated.

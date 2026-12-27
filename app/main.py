@@ -9,12 +9,14 @@ import os
 from typing import BinaryIO
 
 from anyio import CapacityLimiter, to_thread
-from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile, status
+from fastapi import FastAPI, File, HTTPException, Query, Request, Security, UploadFile, status
 from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.security import APIKeyHeader
 from PIL import Image, UnidentifiedImageError
 from prometheus_client import Counter, Gauge, Histogram
 from prometheus_fastapi_instrumentator import Instrumentator
 
+from app.access import API_KEY_HEADER, AccessControlMiddleware, AccessPolicy
 from app.inference import InferenceResult, ONNXDefectClassifier, UnsupportedBitDepthError
 from app.limits import RequestSizeLimitMiddleware, ServingLimits
 from app.schemas import ClassProbability, HealthResponse, PredictionResponse
@@ -128,6 +130,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .bar-row.top .bar-name { color: var(--accent-2); font-weight: 700; }
   .bar-pct { text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); }
   .empty { color: var(--muted); font-size: 14px; padding: 40px 0; text-align: center; }
+  .api-key { display: none; margin-top: 12px; }
+  .api-key label { display: block; margin-bottom: 4px; color: var(--muted); font-size: 13px; }
+  .api-key input { width: 100%; padding: 9px 12px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--panel-2); color: var(--text); font: inherit; }
   .error { margin-top: 12px; padding: 10px 12px; border-radius: 8px; background: rgba(218,54,51,.12);
     border: 1px solid rgba(218,54,51,.5); color: #ff9b97; font-size: 13px; display: none; }
   .spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid #111; border-top-color: transparent;
@@ -162,6 +168,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     </div>
     <input id="fileInput" type="file" accept="image/*" hidden>
     <div id="fileName" class="file-name"></div>
+    <div id="apiKeyRow" class="api-key">
+      <label for="apiKey">API key</label>
+      <input id="apiKey" type="password" autocomplete="off" placeholder="Required for inspection">
+    </div>
     <div class="actions">
       <button id="inspectBtn" class="primary" disabled>Inspect Surface</button>
       <button id="sampleBtn" type="button">Load Sample</button>
@@ -202,6 +212,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   var latVal = document.getElementById("latVal");
   var fpsVal = document.getElementById("fpsVal");
   var bars = document.getElementById("bars");
+  var apiKeyRow = document.getElementById("apiKeyRow");
+  var apiKeyInput = document.getElementById("apiKey");
   var currentFile = null;
   var previewUrl = null;
 
@@ -277,7 +289,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     inspectBtn.innerHTML = '<span class="spinner"></span>Inspecting...';
     var form = new FormData();
     form.append("file", currentFile, currentFile.name);
-    fetch("/predict?top_k=7", { method: "POST", body: form })
+    var headers = {};
+    if (apiKeyInput.value.trim()) { headers["X-API-Key"] = apiKeyInput.value.trim(); }
+    fetch("/predict?top_k=7", { method: "POST", body: form, headers: headers })
       .then(function (res) {
         return res.json().catch(function () { return {}; }).then(function (body) {
           if (!res.ok) { throw new Error(body.detail ? String(body.detail) : "Request failed with HTTP " + res.status); }
@@ -339,6 +353,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     fetch("/health")
       .then(function (res) { if (!res.ok) { throw new Error("HTTP " + res.status); } return res.json(); })
       .then(function (h) {
+        apiKeyRow.style.display = h.auth_required ? "block" : "none";
         var healthy = h.status === "healthy";
         pill.className = "pill " + (healthy ? "healthy" : "degraded");
         text.textContent = healthy ? "Healthy" : "Degraded";
@@ -462,8 +477,14 @@ def create_app(classifier: ONNXDefectClassifier | None = None) -> FastAPI:
     limits = ServingLimits.from_env()
     application.state.limits = limits
 
-    # Added before the instrumentator so that rejected requests still show up in /metrics.
+    access = AccessPolicy.from_env()
+    if not access.auth_required:
+        logger.warning("API_KEYS is not set: /predict accepts unauthenticated requests.")
+
+    # The last middleware added runs first: metrics (so rejections are counted), then access
+    # control, then the size limit.
     application.add_middleware(RequestSizeLimitMiddleware, max_bytes=limits.max_request_bytes)
+    application.add_middleware(AccessControlMiddleware, policy=access)
     Instrumentator(
         should_group_status_codes=False,
         should_ignore_untemplated=True,
@@ -485,6 +506,7 @@ def create_app(classifier: ONNXDefectClassifier | None = None) -> FastAPI:
             model_path=str(clf.model_path) if clf is not None else None,
             runtime_providers=clf.active_providers if clf is not None else [],
             classes=clf.classes if clf is not None else [],
+            auth_required=access.auth_required,
         )
 
     @application.get("/livez", tags=["System"])
@@ -503,7 +525,17 @@ def create_app(classifier: ONNXDefectClassifier | None = None) -> FastAPI:
             {"status": "not_ready"}, status_code=status.HTTP_503_SERVICE_UNAVAILABLE
         )
 
-    @application.post("/predict", response_model=PredictionResponse, tags=["Inference"])
+    @application.post(
+        "/predict",
+        response_model=PredictionResponse,
+        tags=["Inference"],
+        # Documents the header in OpenAPI only; AccessControlMiddleware enforces it.
+        dependencies=[Security(APIKeyHeader(name=API_KEY_HEADER, auto_error=False))],
+        responses={
+            401: {"description": "Missing or invalid API key."},
+            429: {"description": "Rate limit exceeded."},
+        },
+    )
     async def predict(
         request: Request,
         file: UploadFile = File(..., description="Steel surface image file (JPEG/PNG/BMP)."),

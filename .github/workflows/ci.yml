@@ -56,6 +56,7 @@ jobs:
 
       - name: Validate Compose and Prometheus configuration
         env:
+          API_KEYS: ci-only-not-a-real-key
           GRAFANA_ADMIN_PASSWORD: ci-only
         run: |
           docker compose config --quiet

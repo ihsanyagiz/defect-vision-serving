@@ -11,7 +11,8 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 
-def _env_int(name: str, default: int, minimum: int = 1) -> int:
+def env_int(name: str, default: int, minimum: int = 1) -> int:
+    """Read an integer environment variable, failing fast on invalid values."""
     raw = os.getenv(name)
     if raw is None or not raw.strip():
         return default
@@ -36,12 +37,12 @@ class ServingLimits:
     @classmethod
     def from_env(cls) -> ServingLimits:
         return cls(
-            max_request_bytes=_env_int("MAX_REQUEST_BYTES", cls.max_request_bytes),
-            max_image_pixels=_env_int("MAX_IMAGE_PIXELS", cls.max_image_pixels),
-            max_concurrent_predictions=_env_int(
+            max_request_bytes=env_int("MAX_REQUEST_BYTES", cls.max_request_bytes),
+            max_image_pixels=env_int("MAX_IMAGE_PIXELS", cls.max_image_pixels),
+            max_concurrent_predictions=env_int(
                 "MAX_CONCURRENT_PREDICTIONS", cls.max_concurrent_predictions
             ),
-            max_queued_predictions=_env_int("MAX_QUEUED_PREDICTIONS", cls.max_queued_predictions),
+            max_queued_predictions=env_int("MAX_QUEUED_PREDICTIONS", cls.max_queued_predictions),
         )
 
 

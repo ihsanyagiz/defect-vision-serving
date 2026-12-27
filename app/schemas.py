@@ -15,6 +15,7 @@ class HealthResponse(BaseModel):
     model_path: str | None = Field(default=None, description="Path to the active ONNX model.")
     runtime_providers: list[str] = Field(default_factory=list)
     classes: list[str] = Field(default_factory=list)
+    auth_required: bool = Field(default=False, description="Whether /predict needs an API key.")
 
 
 class ClassProbability(BaseModel):
